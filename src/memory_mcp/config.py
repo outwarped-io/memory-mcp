@@ -114,6 +114,65 @@ class Settings(BaseSettings):
         ),
     )
 
+    # ---- Inbound auth (Phase 2a — OIDC bearer-token validation) ------------
+    auth_mode: Literal["none", "oidc", "entra"] = Field(
+        default="none",
+        description=(
+            "Inbound auth mode for the /mcp sub-app. "
+            "'none' (default) = no JWT required (LOCAL-ONLY; required for dev + CI). "
+            "'oidc' = validate bearer tokens against a generic OIDC IdP. "
+            "'entra' = convenience preset deriving OIDC issuer/audience from "
+            "Entra tenant + app ids. /healthz, /readyz, /metrics stay "
+            "unauthenticated in every mode."
+        ),
+    )
+    oidc_issuer: str | None = Field(
+        default=None,
+        description=(
+            "OIDC issuer URL (the 'iss' claim that tokens must carry). "
+            "Required when auth_mode='oidc'. Derived automatically when "
+            "auth_mode='entra'."
+        ),
+    )
+    oidc_audience: str | None = Field(
+        default=None,
+        description=(
+            "Expected token audience (the 'aud' claim). Required when "
+            "auth_mode='oidc'. Derived from entra_app_id when "
+            "auth_mode='entra'."
+        ),
+    )
+    oidc_jwks_url: str | None = Field(
+        default=None,
+        description=(
+            "Optional override for the JWKS endpoint. Defaults to "
+            "'{oidc_issuer}/.well-known/jwks.json' (standard OIDC discovery) "
+            "when omitted."
+        ),
+    )
+    entra_tenant_id: str | None = Field(
+        default=None,
+        description="Entra (Azure AD) tenant id. Required when auth_mode='entra'.",
+    )
+    entra_app_id: str | None = Field(
+        default=None,
+        description="Entra application (client) id. Required when auth_mode='entra'.",
+    )
+    oidc_jwks_cache_ttl_seconds: int = Field(
+        default=3600,
+        ge=60,
+        description="Fresh-cache TTL for fetched JWKS keys before a refresh is attempted.",
+    )
+    oidc_jwks_stale_ttl_seconds: int = Field(
+        default=3600,
+        ge=0,
+        description=(
+            "Stale-while-revalidate window: how long cached JWKS keys may "
+            "still be served (with a WARN) after the upstream JWKS endpoint "
+            "becomes unreachable."
+        ),
+    )
+
     # ---- Observability -----------------------------------------------------
     otel_exporter_otlp_endpoint: str | None = None
     otel_service_name: str = "memory-mcp"
@@ -505,6 +564,68 @@ class Settings(BaseSettings):
                 f"({self.autowire_decompose_per_child_top_k})"
             )
         return self
+
+    @model_validator(mode="after")
+    def _auth_invariants(self) -> Settings:
+        """Enforce auth-mode configuration completeness and derive presets.
+
+        * ``auth_mode='none'`` (default) — no further config required;
+          the server runs LOCAL-ONLY (no JWT validation on ``/mcp``).
+        * ``auth_mode='oidc'`` — ``oidc_issuer`` and ``oidc_audience`` are
+          mandatory. The JWKS URL defaults to standard OIDC discovery
+          (``{issuer}/.well-known/jwks.json``) when ``oidc_jwks_url`` is
+          omitted.
+        * ``auth_mode='entra'`` — ``entra_tenant_id`` and ``entra_app_id``
+          are mandatory; ``oidc_issuer`` and ``oidc_audience`` are derived
+          from them (issuer ``https://login.microsoftonline.com/{tenant}/v2.0``,
+          audience ``api://{app_id}``) unless explicitly overridden.
+
+        Validation runs at config load so a misconfigured deployment fails
+        fast rather than rejecting every inbound request at runtime.
+        """
+        if self.auth_mode == "entra":
+            missing = [
+                name
+                for name, value in (
+                    ("entra_tenant_id", self.entra_tenant_id),
+                    ("entra_app_id", self.entra_app_id),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(f"auth_mode='entra' requires {' and '.join(missing)} to be set")
+            if self.oidc_issuer is None:
+                self.oidc_issuer = f"https://login.microsoftonline.com/{self.entra_tenant_id}/v2.0"
+            if self.oidc_audience is None:
+                self.oidc_audience = f"api://{self.entra_app_id}"
+        elif self.auth_mode == "oidc":
+            missing = [
+                name
+                for name, value in (
+                    ("oidc_issuer", self.oidc_issuer),
+                    ("oidc_audience", self.oidc_audience),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(f"auth_mode='oidc' requires {' and '.join(missing)} to be set")
+        return self
+
+    @property
+    def resolved_jwks_url(self) -> str | None:
+        """Effective JWKS endpoint for the active auth mode.
+
+        Returns the explicit ``oidc_jwks_url`` override when set, otherwise
+        derives the standard OIDC discovery URL from ``oidc_issuer``.
+        ``None`` when ``auth_mode='none'`` or no issuer is resolved.
+        """
+        if self.auth_mode == "none":
+            return None
+        if self.oidc_jwks_url:
+            return self.oidc_jwks_url
+        if self.oidc_issuer:
+            return f"{self.oidc_issuer.rstrip('/')}/.well-known/jwks.json"
+        return None
 
 
 @lru_cache(maxsize=1)

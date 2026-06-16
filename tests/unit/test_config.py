@@ -91,6 +91,121 @@ def test_get_settings_is_cached() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Auth config invariants (Phase 2a — AUTH_MODE none/oidc/entra).
+# ---------------------------------------------------------------------------
+
+
+def test_auth_mode_defaults_to_none() -> None:
+    """With no auth env vars, ``auth_mode`` is ``none`` and JWKS is unset."""
+    s = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert s.auth_mode == "none"
+    assert s.resolved_jwks_url is None
+
+
+def test_auth_entra_preset_derives_issuer_and_audience() -> None:
+    """``entra`` mode auto-derives issuer + audience from tenant + app IDs."""
+    s = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        auth_mode="entra",
+        entra_tenant_id="11111111-1111-1111-1111-111111111111",
+        entra_app_id="22222222-2222-2222-2222-222222222222",
+    )
+    assert s.oidc_issuer == ("https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/v2.0")
+    assert s.oidc_audience == "api://22222222-2222-2222-2222-222222222222"
+    assert s.resolved_jwks_url == (
+        "https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/v2.0/.well-known/jwks.json"
+    )
+
+
+def test_auth_entra_does_not_override_explicit_issuer_audience() -> None:
+    """Explicit issuer/audience survive entra-preset derivation."""
+    s = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        auth_mode="entra",
+        entra_tenant_id="11111111-1111-1111-1111-111111111111",
+        entra_app_id="22222222-2222-2222-2222-222222222222",
+        oidc_issuer="https://issuer.example/",
+        oidc_audience="api://custom",
+    )
+    assert s.oidc_issuer == "https://issuer.example/"
+    assert s.oidc_audience == "api://custom"
+
+
+def test_auth_entra_missing_tenant_and_app_raises() -> None:
+    with pytest.raises(ValueError, match="auth_mode='entra' requires"):
+        Settings(_env_file=None, auth_mode="entra")  # type: ignore[call-arg]
+
+
+def test_auth_entra_missing_app_id_raises() -> None:
+    with pytest.raises(ValueError, match="entra_app_id"):
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            auth_mode="entra",
+            entra_tenant_id="11111111-1111-1111-1111-111111111111",
+        )
+
+
+def test_auth_oidc_requires_issuer_and_audience() -> None:
+    with pytest.raises(ValueError, match="auth_mode='oidc' requires"):
+        Settings(_env_file=None, auth_mode="oidc")  # type: ignore[call-arg]
+
+
+def test_auth_oidc_missing_audience_raises() -> None:
+    with pytest.raises(ValueError, match="oidc_audience"):
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            auth_mode="oidc",
+            oidc_issuer="https://issuer.example/",
+        )
+
+
+def test_auth_oidc_resolved_jwks_url_from_issuer() -> None:
+    s = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        auth_mode="oidc",
+        oidc_issuer="https://issuer.example/",
+        oidc_audience="api://memory-mcp",
+    )
+    assert s.resolved_jwks_url == "https://issuer.example/.well-known/jwks.json"
+
+
+def test_auth_oidc_jwks_url_override_wins() -> None:
+    s = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        auth_mode="oidc",
+        oidc_issuer="https://issuer.example/",
+        oidc_audience="api://memory-mcp",
+        oidc_jwks_url="https://issuer.example/custom/jwks",
+    )
+    assert s.resolved_jwks_url == "https://issuer.example/custom/jwks"
+
+
+def test_auth_mode_env_override() -> None:
+    """``AUTH_MODE`` + OIDC knobs bind from the environment."""
+    with mock.patch.dict(
+        os.environ,
+        {
+            "AUTH_MODE": "oidc",
+            "OIDC_ISSUER": "https://env-issuer.example/",
+            "OIDC_AUDIENCE": "api://from-env",
+        },
+        clear=False,
+    ):
+        s = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert s.auth_mode == "oidc"
+    assert s.oidc_issuer == "https://env-issuer.example/"
+    assert s.oidc_audience == "api://from-env"
+
+
+def test_auth_rejects_invalid_mode() -> None:
+    with (
+        mock.patch.dict(os.environ, {"AUTH_MODE": "totally_made_up"}, clear=False),
+        pytest.raises(ValueError),
+    ):
+        Settings(_env_file=None)  # type: ignore[call-arg]
+
+
+# ---------------------------------------------------------------------------
 # Lifecycle transition matrix — must mirror design.md / migration CHECKs.
 # ---------------------------------------------------------------------------
 

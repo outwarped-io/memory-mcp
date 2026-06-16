@@ -31,6 +31,7 @@ from typing import Any
 from fastapi import FastAPI
 from mcp.server.fastmcp import FastMCP
 
+from memory_mcp.auth import AuthMiddleware
 from memory_mcp.config import Settings, get_settings
 from memory_mcp.db.postgres import dispose_engine, init_engine, session_scope
 from memory_mcp.graph import _close_default_graph_store
@@ -64,7 +65,7 @@ def _healthz_payload(settings: Settings) -> dict[str, object]:
     payload: dict[str, object] = {
         "status": "ok",
         "local_only": True,
-        "auth": "disabled",
+        "auth": settings.auth_mode,
         "bind_host": settings.mcp_http_host,
         "unsafe_remote_bind": unsafe,
         "transport": {
@@ -154,6 +155,10 @@ async def _service_lifespan(
                 "memory-mcp: binding to non-loopback host %r — v1 has NO AUTH; do not expose to untrusted networks",
                 settings.mcp_http_host,
             )
+        if settings.auth_mode == "none":
+            logger.warning(
+                "memory-mcp: AUTH_MODE=none — running in LOCAL-ONLY mode; do not expose externally",
+            )
         logger.info(
             "memory-mcp ready: transport=%s bind=%s:%s mcp_path=/mcp tools=%d",
             settings.mcp_transport,
@@ -189,6 +194,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     mcp_server = build_mcp_server(settings)
     mcp_streamable_app = mcp_server.streamable_http_app()
+    # Inbound OIDC bearer-token validation on the MCP transport only.
+    # ``/healthz`` and ``/readyz`` (mounted on the outer FastAPI app below)
+    # stay unauthenticated so liveness/readiness probes never need a token.
+    # When ``AUTH_MODE=none`` the middleware is a passthrough.
+    mcp_streamable_app.add_middleware(AuthMiddleware, settings=settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
