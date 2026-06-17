@@ -78,7 +78,7 @@ For a non-Docker direct `uvicorn memory_mcp.server:app` run, set `MCP_HTTP_HOST=
 `/healthz` advertises this status:
 
 ```json
-{ "local_only": true, "auth": "disabled", "transport": { "mcp": { "path": "/mcp" } } }
+{ "local_only": true, "auth": "none", "transport": { "mcp": { "path": "/mcp" } } }
 ```
 
 A `WARN` is logged at startup if the bind host is not loopback. Multi-tenant auth (hashed-bearer tokens, `env_grants`, OAuth) is forward-compatible with the v1 schema and lands in v1.5.
@@ -165,7 +165,7 @@ The `server` image build pulls torch + sentence-transformers and takes ~5 min on
 
 ```bash
 curl -s localhost:8080/healthz | jq
-# { "local_only": true, "auth": "disabled", "transport": {...}, ... }
+# { "local_only": true, "auth": "none", "transport": {...}, ... }
 
 curl -s localhost:8080/readyz | jq
 # { "status": "ok", "dependencies": { "postgres": {"status":"ok"}, "qdrant": {...} }, ... }

@@ -13,9 +13,9 @@ v1 = local-only safety
 * If an operator sets ``MCP_HTTP_HOST`` to a non-loopback address, the
   startup logs a loud warning and ``/healthz`` reports
   ``"unsafe_remote_bind": true`` so monitoring picks it up.
-* ``/healthz`` advertises ``"local_only": true`` and ``"auth": "disabled"``
-  so clients can detect they're talking to a v1 build before sending any
-  data.
+* ``/healthz`` advertises ``"local_only": true`` and ``"auth": <auth_mode>``
+  (``"none"`` in local-only builds) so clients can detect the auth posture
+  before sending any data.
 """
 
 from __future__ import annotations

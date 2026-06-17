@@ -20,7 +20,7 @@ from memory_mcp.server import build_app
 def _assert_local_only_flags(body: dict[str, object]) -> None:
     """Required local-only flags. Schema may add fields; these must be present."""
     assert body["local_only"] is True
-    assert body["auth"] == "disabled"
+    assert body["auth"] == "none"
     assert body["bind_host"] == "127.0.0.1"
     assert body["unsafe_remote_bind"] is False
     assert body["transport"]["mcp"]["path"] == "/mcp"  # type: ignore[index]
