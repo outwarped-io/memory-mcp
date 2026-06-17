@@ -87,6 +87,11 @@ class AgentContext:
     attached_env_ids: list[UUID] = field(default_factory=list)
     attached_env_names: list[str] = field(default_factory=list)
     is_default_agent: bool = False
+    principal_id: str | None = None
+    """Authenticated principal identifier from the inbound JWT (``oid`` for
+    Entra, ``sub`` for generic OIDC). ``None`` when ``AUTH_MODE=none`` or the
+    request carried no validated principal. Overlaid in ``_resolve_ctx`` from
+    the ``principal_var`` contextvar set by :class:`AuthMiddleware`."""
 
 
 class IdentityResolver:

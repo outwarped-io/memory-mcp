@@ -80,6 +80,7 @@ from sqlalchemy import select
 
 from memory_mcp import inbox as inbox_mod
 from memory_mcp import rbac
+from memory_mcp.auth import principal_var
 from memory_mcp.browse import (
     MemBrowseRequest,
     MemBrowseResponse,
@@ -299,6 +300,8 @@ async def _resolve_ctx(
         refs = await _resolve_env_refs(_AttachedEnvRefs(env_ids=attached_env_ids, env_names=attached_env_names))
         ctx.attached_env_ids = list(refs.env_ids or [])
         ctx.attached_env_names = []
+    if settings.auth_mode != "none":
+        ctx.principal_id = principal_var.get()
     return ctx
 
 
