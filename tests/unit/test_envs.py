@@ -238,3 +238,56 @@ def test_rbac_deny_aborts_env_list(
             await envs_module.env_list(ctx=ctx_with_session)
 
     asyncio.run(go())
+
+
+# ---------------------------------------------------------------------------
+# Phase 2a ACL request schemas — env ref pair validation (env_id XOR env_name)
+# ---------------------------------------------------------------------------
+
+
+def test_env_grant_request_accepts_env_id_only() -> None:
+    from memory_mcp_schemas.envs import EnvGrantRequest
+
+    req = EnvGrantRequest(env_id=uuid4(), principal_id="user-a", role="writer")
+    assert req.env_name is None
+    assert req.role == "writer"
+
+
+def test_env_grant_request_accepts_env_name_only() -> None:
+    from memory_mcp_schemas.envs import EnvGrantRequest
+
+    req = EnvGrantRequest(env_name="workspace", principal_id="user-a", role="admin")
+    assert req.env_id is None
+
+
+def test_env_grant_request_rejects_both_env_id_and_name() -> None:
+    from memory_mcp_schemas.envs import EnvGrantRequest
+
+    with pytest.raises(ValidationError):
+        EnvGrantRequest(env_id=uuid4(), env_name="workspace", principal_id="user-a", role="reader")
+
+
+def test_env_grant_request_rejects_neither_env_ref() -> None:
+    from memory_mcp_schemas.envs import EnvGrantRequest
+
+    with pytest.raises(ValidationError):
+        EnvGrantRequest(principal_id="user-a", role="reader")
+
+
+def test_env_grant_request_rejects_unknown_role() -> None:
+    from memory_mcp_schemas.envs import EnvGrantRequest
+
+    with pytest.raises(ValidationError):
+        EnvGrantRequest(env_id=uuid4(), principal_id="user-a", role="superuser")
+
+
+def test_env_revoke_request_requires_exactly_one_env_ref() -> None:
+    from memory_mcp_schemas.envs import EnvRevokeRequest
+
+    # Accepts a single ref...
+    assert EnvRevokeRequest(env_id=uuid4(), principal_id="user-a").env_name is None
+    # ...and rejects both / neither.
+    with pytest.raises(ValidationError):
+        EnvRevokeRequest(env_id=uuid4(), env_name="ws", principal_id="user-a")
+    with pytest.raises(ValidationError):
+        EnvRevokeRequest(principal_id="user-a")

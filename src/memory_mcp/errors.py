@@ -27,22 +27,35 @@ class MemoryMCPError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Reserved for v1.5 — DEFINED but never raised in v1 (local-only build).
-# Kept here so tool code paths can have ``except FORBIDDEN_ENV`` shaped
-# handling already wired without conditional imports.
+# Auth enforcement (Phase 2a) — raised by ``rbac.require`` when AUTH_MODE is
+# ``oidc`` / ``entra``. Under ``AUTH_MODE == "none"`` these are never raised
+# (the enforcement gate bypasses), preserving the local-only build's
+# semantics.
 # ---------------------------------------------------------------------------
 
 
 class UnauthorizedError(MemoryMCPError):
-    """Bad / missing / expired token. Reserved; v1 never raises."""
+    """Bad / missing / expired token, or no authenticated principal."""
 
     code = "UNAUTHORIZED"
 
 
 class ForbiddenEnvError(MemoryMCPError):
-    """Caller has no grant on the requested env. Reserved; v1 never raises."""
+    """Caller has no grant — or an insufficient grant — on the requested env."""
 
     code = "FORBIDDEN_ENV"
+
+
+class LastAdminError(MemoryMCPError):
+    """Operation would remove or downgrade the last ``admin`` grant on an env.
+
+    Raised by ``env_revoke`` (revoking the sole admin) and ``env_grant``
+    (re-granting the sole admin to a non-admin role). An env must always
+    retain at least one admin so it never becomes unmanageable; the check is
+    performed under a row lock in the same transaction as the mutation.
+    """
+
+    code = "LAST_ADMIN"
 
 
 class EnvNotAttachedError(MemoryMCPError):
@@ -336,6 +349,7 @@ __all__ = [
     "InvalidInputError",
     "InvalidTransitionError",
     "LLMUnavailableError",
+    "LastAdminError",
     "MemoryMCPError",
     "NotFoundError",
     "SessionRequiredError",

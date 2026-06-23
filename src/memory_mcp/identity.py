@@ -92,6 +92,14 @@ class AgentContext:
     Entra, ``sub`` for generic OIDC). ``None`` when ``AUTH_MODE=none`` or the
     request carried no validated principal. Overlaid in ``_resolve_ctx`` from
     the ``principal_var`` contextvar set by :class:`AuthMiddleware`."""
+    env_roles: dict[UUID, str] = field(default_factory=dict)
+    """Per-env ACL roles granted to ``principal_id``, keyed by ``env_id`` with
+    values from ``env_acls.role`` (``'reader'`` / ``'writer'`` / ``'admin'``).
+    Pre-loaded in ``_resolve_ctx`` via a single ``env_acls`` query when a
+    principal is present and ``AUTH_MODE != none``. Empty when unauthenticated
+    or in local mode. Consumed synchronously by :func:`memory_mcp.rbac.require`
+    as an in-memory hierarchy check (no DB session needed at enforcement
+    time)."""
 
 
 class IdentityResolver:
