@@ -17,6 +17,7 @@ SKIP = {
     "DreamRunScheduledItem",
     "DreamRunSummaryEntry",
     "EntityResponse",
+    "EnvAclResponse",
     "EnvDeleteReport",
     "EnvDeleteResponse",
     "EnvRenameResponse",

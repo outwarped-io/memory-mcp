@@ -97,7 +97,7 @@ from memory_mcp.composers import (
 from memory_mcp.config import Settings, get_settings
 from memory_mcp.context_pack import ContextPackResponse
 from memory_mcp.context_pack import pack as context_pack
-from memory_mcp.db.models import Memory, Task
+from memory_mcp.db.models import EnvAcl, Memory, Task
 from memory_mcp.db.postgres import session_scope
 from memory_mcp.db.types import TaskRelationKind, TaskStatus
 from memory_mcp.decisions import AdrExportResponse
@@ -146,13 +146,19 @@ from memory_mcp.env_ops.snapshot import create_snapshot, restore_snapshot
 from memory_mcp.env_resolve import _resolve_env_refs
 from memory_mcp.envs import (
     AttachedEnvsResponse,
+    EnvAclResponse,
     EnvCreateRequest,
+    EnvGrantRequest,
     EnvResponse,
+    EnvRevokeRequest,
+    env_acls_browse,
     env_attach,
     env_create,
     env_detach,
     env_get,
+    env_grant,
     env_list,
+    env_revoke,
 )
 from memory_mcp.errors import EnvNotAttachedError, InvalidInputError, MemoryMCPError, NotFoundError
 from memory_mcp.graph import (
@@ -302,6 +308,12 @@ async def _resolve_ctx(
         ctx.attached_env_names = []
     if settings.auth_mode != "none":
         ctx.principal_id = principal_var.get()
+        if ctx.principal_id is not None:
+            async with session_scope() as s:
+                result = await s.execute(
+                    select(EnvAcl.env_id, EnvAcl.role).where(EnvAcl.principal_id == ctx.principal_id)
+                )
+                ctx.env_roles = {row.env_id: row.role for row in result}
     return ctx
 
 
@@ -1832,6 +1844,96 @@ def build_mcp_server(
         )
         out: EnvResponse = await env_create(request, ctx=ctx)
         return _dump(out)
+
+    @mcp.tool()
+    @_wrap
+    async def env_grant_(
+        request: EnvGrantRequest,
+        agent_id: UUID | None = None,
+        attached_env_ids: list[UUID] | None = None,
+        attached_env_names: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Grant a principal a role on an env (admin-only). See ADR 0001 §3.
+
+        ``role`` is one of ``admin`` / ``writer`` / ``reader``. Re-granting an
+        existing principal overwrites the role. Requires the caller to hold
+        ``admin`` on the target env (the first ``env_create_`` caller is
+        bootstrapped as admin). Under ``AUTH_MODE=none`` the check is a
+        pass-through.
+
+        Example:
+            {
+              "request": {
+                "env_id": "00000000-0000-0000-0000-000000000101",
+                "principal_id": "user-bob@example.com",
+                "role": "writer"
+              }
+            }
+        """
+        ctx = await _resolve_ctx(
+            agent_id=agent_id,
+            attached_env_ids=attached_env_ids,
+            attached_env_names=attached_env_names,
+        )
+        request = await _resolve_env_refs(request)
+        out: EnvAclResponse = await env_grant(request, ctx=ctx)
+        return _dump(out)
+
+    @mcp.tool()
+    @_wrap
+    async def env_revoke_(
+        request: EnvRevokeRequest,
+        agent_id: UUID | None = None,
+        attached_env_ids: list[UUID] | None = None,
+        attached_env_names: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Revoke a principal's ACL row on an env (admin-only). See ADR 0001 §3.
+
+        Returns ``{"removed": true}`` when a grant was removed, ``false`` when
+        there was no matching grant. Requires ``admin`` on the target env;
+        ``AUTH_MODE=none`` makes the check a pass-through.
+
+        Example:
+            {
+              "request": {
+                "env_id": "00000000-0000-0000-0000-000000000101",
+                "principal_id": "user-bob@example.com"
+              }
+            }
+        """
+        ctx = await _resolve_ctx(
+            agent_id=agent_id,
+            attached_env_ids=attached_env_ids,
+            attached_env_names=attached_env_names,
+        )
+        request = await _resolve_env_refs(request)
+        removed = await env_revoke(request, ctx=ctx)
+        return {"removed": removed}
+
+    @mcp.tool()
+    @_wrap
+    async def env_acls_browse_(
+        env_id: UUID,
+        agent_id: UUID | None = None,
+        attached_env_ids: list[UUID] | None = None,
+        attached_env_names: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List every ACL row on an env (read-grant required). See ADR 0001 §3.
+
+        Requires at least ``reader`` on the target env; ``AUTH_MODE=none``
+        makes the check a pass-through.
+
+        Example:
+            {
+              "env_id": "00000000-0000-0000-0000-000000000101"
+            }
+        """
+        ctx = await _resolve_ctx(
+            agent_id=agent_id,
+            attached_env_ids=attached_env_ids,
+            attached_env_names=attached_env_names,
+        )
+        return _dump(await env_acls_browse(env_id, ctx=ctx))
 
     @mcp.tool()
     @_wrap

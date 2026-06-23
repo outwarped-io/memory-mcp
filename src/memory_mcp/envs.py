@@ -41,20 +41,25 @@ from uuid import UUID
 
 from memory_mcp_schemas.envs import (
     AttachedEnvsResponse,
+    EnvAclResponse,
     EnvCreateRequest,
+    EnvGrantRequest,
     EnvResponse,
+    EnvRevokeRequest,
 )
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
 from memory_mcp import rbac
 from memory_mcp.config import Settings, get_settings
-from memory_mcp.db.models import Environment
+from memory_mcp.db.models import EnvAcl, Environment
 from memory_mcp.db.postgres import session_scope
 from memory_mcp.errors import (
     AlreadyExistsError,
     EnvNotFoundError,
     EnvRefAmbiguousError,
+    LastAdminError,
     NotFoundError,
     SessionRequiredError,
 )
@@ -78,8 +83,17 @@ async def create_env(
     kind: str | None,
     retention_policy: dict[str, Any],
     default_embedding_model_id: str,
+    bootstrap_admin_principal_id: str | None = None,
 ) -> Environment:
-    """INSERT a new environment row. Raises :class:`AlreadyExistsError` on name collision."""
+    """INSERT a new environment row. Raises :class:`AlreadyExistsError` on name collision.
+
+    When ``bootstrap_admin_principal_id`` is provided, the bootstrap ``admin``
+    ``env_acls`` row is inserted in the **same transaction** as the environment
+    (ADR 0001 §3). This makes env-creation and the first admin grant atomic: a
+    crash can never leave an env with zero ACL rows (an unrecoverable orphan
+    under ``AUTH_MODE != none``). When ``None`` (``AUTH_MODE=none`` / no
+    principal) no ACL row is seeded — local-only semantics are preserved.
+    """
     row = Environment(
         name=name,
         kind=kind,
@@ -91,6 +105,16 @@ async def create_env(
             s.add(row)
             await s.flush()
             await s.refresh(row)
+            if bootstrap_admin_principal_id is not None:
+                s.add(
+                    EnvAcl(
+                        env_id=row.id,
+                        principal_id=bootstrap_admin_principal_id,
+                        role="admin",
+                        granted_by="bootstrap",
+                    )
+                )
+                await s.flush()
     except IntegrityError as exc:
         raise AlreadyExistsError(
             f"environment with name {name!r} already exists",
@@ -226,13 +250,21 @@ async def env_create(
     settings = settings or get_settings()
 
     default_model = request.default_embedding_model_id or settings.embedding_model_id
+    # Bootstrap rule (ADR 0001 §3): the first authenticated caller of
+    # ``env_create`` becomes the env owner (role=admin). The bootstrap ACL row
+    # is seeded in the SAME transaction as the env insert (see ``create_env``)
+    # so creation + admin grant commit together — no orphan env without an
+    # admin. When auth is off (``ctx.principal_id is None``) no ACL row is
+    # seeded — local-only mode keeps the unauthenticated semantics.
     row = await create_env(
         name=request.name,
         kind=request.kind,
         retention_policy=request.retention_policy,
         default_embedding_model_id=default_model,
+        bootstrap_admin_principal_id=ctx.principal_id,
     )
     log.info("envs: created env %s (%s)", row.id, row.name)
+
     return EnvResponse.model_validate(row)
 
 
@@ -354,6 +386,115 @@ async def _build_attached_response(
 
 
 # ---------------------------------------------------------------------------
+# Per-env ACL management (Phase 2a auth, subtask 04). See ADR 0001 §3.
+# ---------------------------------------------------------------------------
+
+
+async def _locked_admin_principals(s: Any, env_id: UUID | None) -> set[str]:
+    """Return the env's current ``admin`` principals, locked ``FOR UPDATE``.
+
+    Locking the admin rows for the duration of the surrounding transaction
+    serialises concurrent grant/revoke operations on the same env, so the
+    last-admin invariant cannot be defeated by a race (two callers each
+    seeing two admins and both removing one).
+    """
+    result = await s.execute(
+        select(EnvAcl.principal_id).where(EnvAcl.env_id == env_id).where(EnvAcl.role == "admin").with_for_update()
+    )
+    return set(result.scalars().all())
+
+
+async def env_grant(request: EnvGrantRequest, *, ctx: AgentContext) -> EnvAclResponse:
+    """Grant ``principal_id`` a role on ``env_id`` (admin-only).
+
+    Upserts the ``env_acls`` row: a re-grant for an existing principal
+    overwrites the role and re-stamps ``granted_by`` / ``granted_at``.
+
+    Guards the last-admin invariant: a re-grant that would downgrade the sole
+    remaining ``admin`` to a lesser role is rejected with
+    :class:`LastAdminError` (checked under a row lock in the same transaction).
+    """
+    rbac.require("admin", request.env_id, ctx=ctx)
+    granted_by = ctx.principal_id or "system"
+    async with session_scope() as s:
+        admins = await _locked_admin_principals(s, request.env_id)
+        if request.role != "admin" and request.principal_id in admins and len(admins) == 1:
+            raise LastAdminError(
+                "cannot downgrade the last admin of an env",
+                env_id=str(request.env_id),
+                principal_id=request.principal_id,
+            )
+        stmt = (
+            pg_insert(EnvAcl)
+            .values(
+                env_id=request.env_id,
+                principal_id=request.principal_id,
+                role=request.role,
+                granted_by=granted_by,
+            )
+            .on_conflict_do_update(
+                index_elements=["env_id", "principal_id"],
+                set_={
+                    "role": request.role,
+                    "granted_by": granted_by,
+                    "granted_at": func.now(),
+                },
+            )
+            .returning(EnvAcl)
+        )
+        row = (await s.execute(stmt)).scalar_one()
+        await s.flush()
+        response = EnvAclResponse.model_validate(row)
+    log.info(
+        "envs: granted %s role on env %s to principal %s",
+        request.role,
+        request.env_id,
+        request.principal_id,
+    )
+    return response
+
+
+async def env_revoke(request: EnvRevokeRequest, *, ctx: AgentContext) -> bool:
+    """Revoke ``principal_id``'s ACL row on ``env_id`` (admin-only).
+
+    Returns ``True`` when a row was removed, ``False`` when there was no
+    matching grant.
+
+    Guards the last-admin invariant: revoking the sole remaining ``admin`` is
+    rejected with :class:`LastAdminError` (checked under a row lock in the same
+    transaction).
+    """
+    rbac.require("admin", request.env_id, ctx=ctx)
+    async with session_scope() as s:
+        admins = await _locked_admin_principals(s, request.env_id)
+        if request.principal_id in admins and len(admins) == 1:
+            raise LastAdminError(
+                "cannot revoke the last admin of an env",
+                env_id=str(request.env_id),
+                principal_id=request.principal_id,
+            )
+        stmt = delete(EnvAcl).where(EnvAcl.env_id == request.env_id).where(EnvAcl.principal_id == request.principal_id)
+        result = await s.execute(stmt)
+    removed = bool(result.rowcount)
+    log.info(
+        "envs: revoke env %s principal %s (removed=%s)",
+        request.env_id,
+        request.principal_id,
+        removed,
+    )
+    return removed
+
+
+async def env_acls_browse(env_id: UUID, *, ctx: AgentContext) -> list[EnvAclResponse]:
+    """List every ACL row on ``env_id`` (read-grant required)."""
+    rbac.require("read", env_id, ctx=ctx)
+    async with session_scope() as s:
+        stmt = select(EnvAcl).where(EnvAcl.env_id == env_id).order_by(EnvAcl.granted_at, EnvAcl.principal_id)
+        rows = list((await s.execute(stmt)).scalars().all())
+    return [EnvAclResponse.model_validate(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
 # Single entry point for the transport layer.
 # ---------------------------------------------------------------------------
 
@@ -404,12 +545,15 @@ __all__ = [
     "EnvSessionState",
     "build_request_context",
     "create_env",
+    "env_acls_browse",
     "env_attach",
     "env_create",
     "env_detach",
     "env_get",
+    "env_grant",
     "env_list",
     "env_list_attached",
+    "env_revoke",
     "get_env_by_id",
     "get_env_by_name",
     "get_env_by_name_ci",
